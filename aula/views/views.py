@@ -561,21 +561,19 @@ class GetPdfPagesView(APIView):
 
 
 class GuardarRespuestasExamenProgramaAPIView(APIView):
-    
+    @transaction.atomic
     def post(self, request, *args, **kwargs):
-        respuestas_data = request.data.get('respuestas', [])  # Lista de respuestas
-        examen_id = request.data.get('examenId')
-        programa_id = request.data.get('programaId')
-        estudiante_id = request.user.id  # Asumimos que el usuario está autenticado
-        
-        # Validación de datos recibidos
-        if not respuestas_data:
+        respuestas_data = request.data.get("respuestas")
+        examen_id = request.data.get("examenId")
+        programa_id = request.data.get("programaId")
+
+        if not isinstance(respuestas_data, dict) or not respuestas_data:
             return Response({"detail": "No se han proporcionado respuestas."}, status=status.HTTP_400_BAD_REQUEST)
         if not examen_id:
             return Response({"detail": "El ID del examen es requerido."}, status=status.HTTP_400_BAD_REQUEST)
         if not programa_id:
             return Response({"detail": "El ID del programa es requerido."}, status=status.HTTP_400_BAD_REQUEST)
-        
+
         try:
             examen = Examen.objects.get(pk=examen_id)
         except Examen.DoesNotExist:
@@ -587,197 +585,225 @@ class GuardarRespuestasExamenProgramaAPIView(APIView):
             return Response({"detail": "El programa no existe."}, status=status.HTTP_404_NOT_FOUND)
 
         try:
-            estudiante = EstudianteUser.objects.get(pk=estudiante_id)
+            estudiante = EstudianteUser.objects.get(pk=request.user.id)
         except EstudianteUser.DoesNotExist:
             return Response({"detail": "El estudiante no existe."}, status=status.HTTP_404_NOT_FOUND)
 
-        # Obtener el número total de preguntas en el examen
-        total_preguntas = Pregunta.objects.filter(preexacod=examen).count()
-        
-        # Calcular la puntuación por cada respuesta correcta
-        puntuacion_por_respuesta_correcta = 100.00 / total_preguntas if total_preguntas > 0 else 0.0
-        
-        puntuacion_total = 0.0
-        
-        for pregunta_id, alternativa_id in respuestas_data.items():
-            try:
-                pregunta = Pregunta.objects.get(pk=pregunta_id)
-            except Pregunta.DoesNotExist:
-                return Response({"detail": f"La pregunta con ID {pregunta_id} no existe."}, status=status.HTTP_404_NOT_FOUND)
+        if not MatriculaPrograma.objects.filter(matproestcod=estudiante, matproprocod=programa).exists():
+            return Response({"detail": "El estudiante no está matriculado en este programa."}, status=status.HTTP_403_FORBIDDEN)
+        if not programa.cursos.filter(pk=examen.exacurcod_id).exists():
+            return Response({"detail": "El curso del examen no pertenece a este programa."}, status=status.HTTP_400_BAD_REQUEST)
 
-            try:
-                alternativa = Alternativa.objects.get(pk=alternativa_id)
-            except Alternativa.DoesNotExist:
-                return Response({"detail": f"La alternativa con ID {alternativa_id} no existe."}, status=status.HTTP_404_NOT_FOUND)
-            
-            # Calcular la puntuación según la lógica del negocio
+        preguntas_por_id = {
+            str(pregunta.pk): pregunta
+            for pregunta in Pregunta.objects.filter(preexacod=examen)
+        }
+        if set(map(str, respuestas_data.keys())) != set(preguntas_por_id):
+            return Response({"detail": "Debe responder todas las preguntas de este examen."}, status=status.HTTP_400_BAD_REQUEST)
+
+        total_preguntas = len(preguntas_por_id)
+        puntuacion_por_respuesta_correcta = 100.00 / total_preguntas if total_preguntas else 0.0
+        puntuacion_total = 0.0
+        respuestas_validadas = []
+
+        for pregunta_id, alternativa_id in respuestas_data.items():
+            pregunta = preguntas_por_id[str(pregunta_id)]
+            alternativa = Alternativa.objects.filter(pk=alternativa_id, altprecod=pregunta).first()
+            if not alternativa:
+                return Response(
+                    {"detail": f"La alternativa no corresponde a la pregunta {pregunta_id}."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
             puntuacion = puntuacion_por_respuesta_correcta if alternativa.altcor else 0.0
             puntuacion_total += puntuacion
-            
-            # Verificar si ya existe un registro de respuesta para esta pregunta
-            respuesta_existente = RespuestaExamenPrograma.objects.filter(
+            respuestas_validadas.append((pregunta, alternativa, puntuacion))
+
+        estado_pendiente, _ = EstadoExamen.objects.get_or_create(estexanom="Pendiente")
+        estado_nombre = "Aprobado" if puntuacion_total >= 85.0 else "Reprobado"
+        estado_final = EstadoExamen.objects.get(estexanom=estado_nombre)
+        registro_examen, _ = RegistroExamenPrograma.objects.get_or_create(
+            regexaproestcod=estudiante,
+            regexaproprocod=programa,
+            regexaproexacod=examen,
+            defaults={
+                "regexapropun": 0.0,
+                "regexaproint": 0,
+                "regexaproestexacod": estado_pendiente,
+            },
+        )
+
+        for pregunta, alternativa, puntuacion in respuestas_validadas:
+            RespuestaExamenPrograma.objects.update_or_create(
                 resproestcod=estudiante,
+                resproprocod=programa,
                 resproexacod=examen,
                 resproprecod=pregunta,
-                resproprocod=programa,
-            ).first()
+                defaults={"resproaltcod": alternativa, "respropun": puntuacion},
+            )
 
-            if respuesta_existente:
-                # Actualizar la respuesta existente
-                respuesta_existente.resproaltcod = alternativa
-                respuesta_existente.respropun = puntuacion
-                respuesta_existente.save()
-            else:
-                # Crear una nueva respuesta si no existe
-                nueva_respuesta = RespuestaExamenPrograma(
-                    respropun=puntuacion,
-                    resproestcod=estudiante,
-                    resproexacod=examen,
-                    resproprecod=pregunta,
-                    resproaltcod=alternativa,
-                    resproprocod=programa,
-                )
-                nueva_respuesta.save()
-        
-        # Obtener el registro del examen para el estudiante y el curso
-        registro_examen, created = RegistroExamenPrograma.objects.get_or_create(
-            regexaproestcod=estudiante,
-            regexaproexacod=examen,
-            regexaproprocod=programa,
-        )
-        
-        # Actualizar la puntuación total y el número de intentos
         registro_examen.regexapropun = puntuacion_total
         registro_examen.regexaproint += 1
-        
-        # Actualizar el estado del examen según la puntuación obtenida
-        estado_aprobado = EstadoExamen.objects.get(estexanom="Aprobado")
-        estado_desaprobado = EstadoExamen.objects.get(estexanom="Reprobado")
-        if puntuacion_total >= 85.0:
-            registro_examen.regexaproestexacod = estado_aprobado
-        else:
-            registro_examen.regexaproestexacod = estado_desaprobado
-
+        registro_examen.regexaproestexacod = estado_final
         registro_examen.save()
-        
-        # Calcular el promedio de todas las puntuaciones de exámenes del estudiante en el programa
-        registros_examen = RegistroExamenPrograma.objects.filter(
-            regexaproestcod=estudiante,
-            regexaproprocod=programa
+
+        return Response(
+            {
+                "message": "Respuestas guardadas con éxito.",
+                "puntaje": puntuacion_total,
+                "intentos": registro_examen.regexaproint,
+                "estado": estado_nombre,
+            },
+            status=status.HTTP_200_OK,
         )
-        promedio_puntuacion = registros_examen.aggregate(promedio=Avg('regexapropun'))['promedio']
-        
-        return Response({"message": "Respuestas guardadas o actualizadas con éxito."}, status=status.HTTP_200_OK)
 
 
 class GuardarRespuestasExamenCursoAPIView(APIView):
-    
+    @transaction.atomic
     def post(self, request, *args, **kwargs):
-        respuestas_data = request.data.get('respuestas', [])  # Lista de respuestas
-        examen_id = request.data.get('examenId')
-        programa_id = request.data.get('programaId')
-        estudiante_id = request.user.id  # Asumimos que el usuario está autenticado
-        
-        # Validación de datos recibidos
-        if not respuestas_data:
+        respuestas_data = request.data.get("respuestas")
+        examen_id = request.data.get("examenId")
+        curso_id = request.data.get("cursoId")
+        programa_id = request.data.get("programaId")
+
+        if not isinstance(respuestas_data, dict) or not respuestas_data:
             return Response({"detail": "No se han proporcionado respuestas."}, status=status.HTTP_400_BAD_REQUEST)
         if not examen_id:
             return Response({"detail": "El ID del examen es requerido."}, status=status.HTTP_400_BAD_REQUEST)
-        if not programa_id:
-            return Response({"detail": "El ID del programa es requerido."}, status=status.HTTP_400_BAD_REQUEST)
-        
+        if not curso_id:
+            return Response({"detail": "El ID del curso es requerido."}, status=status.HTTP_400_BAD_REQUEST)
+
         try:
             examen = Examen.objects.get(pk=examen_id)
         except Examen.DoesNotExist:
             return Response({"detail": "El examen no existe."}, status=status.HTTP_404_NOT_FOUND)
 
         try:
-            programa = Programa.objects.get(pk=programa_id)
-        except Programa.DoesNotExist:
-            return Response({"detail": "El programa no existe."}, status=status.HTTP_404_NOT_FOUND)
+            curso = Curso.objects.get(pk=curso_id)
+        except Curso.DoesNotExist:
+            return Response({"detail": "El curso no existe."}, status=status.HTTP_404_NOT_FOUND)
+
+        if examen.exacurcod_id != curso.pk:
+            return Response({"detail": "El examen no corresponde al curso indicado."}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
-            estudiante = EstudianteUser.objects.get(pk=estudiante_id)
+            estudiante = EstudianteUser.objects.get(pk=request.user.id)
         except EstudianteUser.DoesNotExist:
             return Response({"detail": "El estudiante no existe."}, status=status.HTTP_404_NOT_FOUND)
 
-        # Obtener el número total de preguntas en el examen
-        total_preguntas = Pregunta.objects.filter(preexacod=examen).count()
-        
-        # Calcular la puntuación por cada respuesta correcta
-        puntuacion_por_respuesta_correcta = 100.00 / total_preguntas if total_preguntas > 0 else 0.0
-        
-        puntuacion_total = 0.0
-        
-        for pregunta_id, alternativa_id in respuestas_data.items():
+        programa = None
+        if programa_id:
             try:
-                pregunta = Pregunta.objects.get(pk=pregunta_id)
-            except Pregunta.DoesNotExist:
-                return Response({"detail": f"La pregunta con ID {pregunta_id} no existe."}, status=status.HTTP_404_NOT_FOUND)
+                programa = Programa.objects.get(pk=programa_id)
+            except Programa.DoesNotExist:
+                return Response({"detail": "El programa no existe."}, status=status.HTTP_404_NOT_FOUND)
+            if not MatriculaPrograma.objects.filter(matproestcod=estudiante, matproprocod=programa).exists():
+                return Response({"detail": "El estudiante no está matriculado en este programa."}, status=status.HTTP_403_FORBIDDEN)
+            if not programa.cursos.filter(pk=curso.pk).exists():
+                return Response({"detail": "El curso no pertenece al programa indicado."}, status=status.HTTP_400_BAD_REQUEST)
+        elif not MatriculaCurso.objects.filter(matcurestcod=estudiante, matcurcurcod=curso).exists():
+            programas_matriculados = MatriculaPrograma.objects.filter(
+                matproestcod=estudiante,
+            ).select_related("matproprocod")
+            programas_con_curso = [
+                matricula.matproprocod
+                for matricula in programas_matriculados
+                if matricula.matproprocod.cursos.filter(pk=curso.pk).exists()
+            ]
+            if len(programas_con_curso) == 1:
+                programa = programas_con_curso[0]
+            elif len(programas_con_curso) > 1:
+                return Response(
+                    {"detail": "Indique el programa al que corresponde este examen."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            else:
+                return Response({"detail": "El estudiante no está matriculado en este curso."}, status=status.HTTP_403_FORBIDDEN)
 
-            try:
-                alternativa = Alternativa.objects.get(pk=alternativa_id)
-            except Alternativa.DoesNotExist:
-                return Response({"detail": f"La alternativa con ID {alternativa_id} no existe."}, status=status.HTTP_404_NOT_FOUND)
-            
-            # Calcular la puntuación según la lógica del negocio
+        preguntas_por_id = {
+            str(pregunta.pk): pregunta
+            for pregunta in Pregunta.objects.filter(preexacod=examen)
+        }
+        if set(map(str, respuestas_data.keys())) != set(preguntas_por_id):
+            return Response({"detail": "Debe responder todas las preguntas de este examen."}, status=status.HTTP_400_BAD_REQUEST)
+
+        total_preguntas = len(preguntas_por_id)
+        puntuacion_por_respuesta_correcta = 100.00 / total_preguntas if total_preguntas else 0.0
+        puntuacion_total = 0.0
+        respuestas_validadas = []
+
+        for pregunta_id, alternativa_id in respuestas_data.items():
+            pregunta = preguntas_por_id[str(pregunta_id)]
+            alternativa = Alternativa.objects.filter(pk=alternativa_id, altprecod=pregunta).first()
+            if not alternativa:
+                return Response(
+                    {"detail": f"La alternativa no corresponde a la pregunta {pregunta_id}."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
             puntuacion = puntuacion_por_respuesta_correcta if alternativa.altcor else 0.0
             puntuacion_total += puntuacion
-            
-            # Verificar si ya existe un registro de respuesta para esta pregunta
-            respuesta_existente = RespuestaExamenCurso.objects.filter(
-                rescurestcod=estudiante,
-                rescurexacod=examen,
-                rescurprecod=pregunta,
-            ).first()
+            respuestas_validadas.append((pregunta, alternativa, puntuacion))
 
-            if respuesta_existente:
-                # Actualizar la respuesta existente
-                respuesta_existente.rescuraltcod = alternativa
-                respuesta_existente.rescurpun = puntuacion
-                respuesta_existente.save()
-            else:
-                # Crear una nueva respuesta si no existe
-                nueva_respuesta = RespuestaExamenCurso(
-                    rescurpun=puntuacion,
+        estado_pendiente, _ = EstadoExamen.objects.get_or_create(estexanom="Pendiente")
+        estado_nombre = "Aprobado" if puntuacion_total >= 85.0 else "Reprobado"
+        estado_final = EstadoExamen.objects.get(estexanom=estado_nombre)
+
+        if programa:
+            registro_examen, _ = RegistroExamenPrograma.objects.get_or_create(
+                regexaproestcod=estudiante,
+                regexaproprocod=programa,
+                regexaproexacod=examen,
+                defaults={
+                    "regexapropun": 0.0,
+                    "regexaproint": 0,
+                    "regexaproestexacod": estado_pendiente,
+                },
+            )
+            for pregunta, alternativa, puntuacion in respuestas_validadas:
+                RespuestaExamenPrograma.objects.update_or_create(
+                    resproestcod=estudiante,
+                    resproprocod=programa,
+                    resproexacod=examen,
+                    resproprecod=pregunta,
+                    defaults={"resproaltcod": alternativa, "respropun": puntuacion},
+                )
+            registro_examen.regexapropun = puntuacion_total
+            registro_examen.regexaproint += 1
+            registro_examen.regexaproestexacod = estado_final
+            registro_examen.save()
+            intentos = registro_examen.regexaproint
+        else:
+            registro_examen, _ = RegistroExamenCurso.objects.get_or_create(
+                regexacurestcod=estudiante,
+                regexacurcurcod=curso,
+                regexacurexacod=examen,
+                defaults={
+                    "regexacurpun": 0.0,
+                    "regexacurint": 0,
+                    "regexacurestexacod": estado_pendiente,
+                },
+            )
+            for pregunta, alternativa, puntuacion in respuestas_validadas:
+                RespuestaExamenCurso.objects.update_or_create(
                     rescurestcod=estudiante,
                     rescurexacod=examen,
                     rescurprecod=pregunta,
-                    rescuraltcod=alternativa,
+                    defaults={"rescuraltcod": alternativa, "rescurpun": puntuacion},
                 )
-                nueva_respuesta.save()
-        
-        # Obtener el registro del examen para el estudiante y el curso
-        registro_examen, created = RegistroExamenCurso.objects.get_or_create(
-            regexacurestcod=estudiante,
-            regexacurexacod=examen,
-        )
-        
-        # Actualizar la puntuación total y el número de intentos
-        registro_examen.regexacurpun = puntuacion_total
-        registro_examen.regexacurint += 1
-        
-        # Actualizar el estado del examen según la puntuación obtenida
-        estado_aprobado = EstadoExamen.objects.get(estexanom="Aprobado")
-        estado_desaprobado = EstadoExamen.objects.get(estexanom="Reprobado")
-        if puntuacion_total >= 85.0:
-            registro_examen.regexacurestexacod = estado_aprobado
-        else:
-            registro_examen.regexacurestexacod = estado_desaprobado
+            registro_examen.regexacurpun = puntuacion_total
+            registro_examen.regexacurint += 1
+            registro_examen.regexacurestexacod = estado_final
+            registro_examen.save()
+            intentos = registro_examen.regexacurint
 
-        registro_examen.save()
-        
-        # Calcular el promedio de todas las puntuaciones de exámenes del estudiante en el programa
-        registros_examen = RegistroExamenCurso.objects.filter(
-            regexacurestcod=estudiante,
-            regexacurcurcod=programa
+        return Response(
+            {
+                "message": "Respuestas guardadas con éxito.",
+                "puntaje": puntuacion_total,
+                "intentos": intentos,
+                "estado": estado_nombre,
+            },
+            status=status.HTTP_200_OK,
         )
-        promedio_puntuacion = registros_examen.aggregate(promedio=Avg('regexapun'))['promedio']
-        
-        
-        return Response({"message": "Respuestas guardadas o actualizadas con éxito."}, status=status.HTTP_200_OK)
-    
-
 
 
 class GuardarRespuestasAPIView(APIView):
